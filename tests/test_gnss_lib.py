@@ -460,12 +460,12 @@ def test_gnss_ngl_script(tmp_path, run_script):
             c = line.split()
             rows[c[0]] = c
     assert set(rows) == {'REF0', 'STA1', 'STA2'}  # FAR1 not selected
-    # sta orig lon lat hgt x y n_pix losE losN losU n_outlier status
-    # dist_ref n_epoch vel_insar vel_gnss dvel rms corr offset trend
-    assert rows['REF0'][12] == 'ref'
+    # sta orig lon lat hgt above_dem x y n_pix losE losN losU n_outlier
+    # status dist_ref n_epoch vel_insar vel_gnss dvel rms corr offset trend
+    assert rows['REF0'][13] == 'ref'
     for sta in ['STA1', 'STA2']:
-        assert rows[sta][12] == 'ok'
-        vel_insar, vel_gnss = float(rows[sta][15]), float(rows[sta][16])
+        assert rows[sta][13] == 'ok'
+        vel_insar, vel_gnss = float(rows[sta][16]), float(rows[sta][17])
         assert vel_insar == pytest.approx(vup[sta_xy[sta][::-1]]*U, abs=0.5)
         assert vel_gnss == pytest.approx(vel_insar, abs=0.5)
     # sta date comp types offset sigma applied info
@@ -520,11 +520,13 @@ def test_gnss_ngl_script(tmp_path, run_script):
     assert '# reference station: FAR2 (GNSS only' in text
     rows = {line.split()[0]: line.split() for line in text.splitlines()
             if not line.startswith('#')}
-    assert rows['FAR2'][12] == 'ref'
-    assert rows['STA1'][12] == 'ok'
-    assert float(rows['STA1'][13]) == pytest.approx(
+    assert rows['FAR2'][13] == 'ref'
+    # No height above DEM outside the area, nor without hgt in the cum file
+    assert rows['FAR2'][5] == 'nan' and rows['STA1'][5] == 'nan'
+    assert rows['STA1'][13] == 'ok'
+    assert float(rows['STA1'][14]) == pytest.approx(
         gnss_lib.dist_km(lon1 + x*dlon, lat1 + y*dlat, 139.0, 35.3), abs=0.2)
-    vel_insar, vel_gnss = float(rows['STA1'][15]), float(rows['STA1'][16])
+    vel_insar, vel_gnss = float(rows['STA1'][16]), float(rows['STA1'][17])
     assert vel_insar == pytest.approx(vup[y, x]*U, abs=0.5)
     assert vel_gnss == pytest.approx(vel_insar, abs=0.5)
     assert (out2 / 'ts_STA1.png').exists() and (out2 / 'enu_FAR2.png').exists()
@@ -545,6 +547,7 @@ def build_dateline(path, n_im):
     cum.h5 across the 180 deg meridian with n_im epochs every 36 days, and
     NGL files in path/dl. The ref area (pixel 0, 0) is masked and has no
     data at the epochs 5 and 6. InSAR has a common offset in each epoch.
+    The DEM is 90 m (stations are at 100 m), and nan at EAST.
     """
     rng = np.random.default_rng(2)
     length, width = 40, 60
@@ -560,9 +563,11 @@ def build_dateline(path, n_im):
     cum[[5, 6], 0, 0] = np.nan
     mask = np.ones((length, width), np.float32)
     mask[0, 0] = 0
+    hgt = np.full((length, width), 90, np.float32)
+    hgt[30, 50] = np.nan
     with h5py.File(path / 'cum.h5', 'w') as f:
         for key, val in [
-                ('cum', cum), ('vel', vel), ('mask', mask),
+                ('cum', cum), ('vel', vel), ('mask', mask), ('hgt', hgt),
                 ('imdates', np.array([int(f'{gnss_lib.mjd2date(m):%Y%m%d}')
                                       for m in mjd_im], dtype=np.int32)),
                 ('refarea', '0:1/0:1'), ('corner_lat', lat1),
@@ -611,11 +616,13 @@ def test_script_dateline_masked_ref_and_failed_update(tmp_path, monkeypatch,
             if not line.startswith('#')}
     assert set(rows) == {'WEST', 'EAST'}
     assert float(rows['EAST'][2]) == pytest.approx(180.02)
+    assert rows['WEST'][4:6] == ['100.0', '10.0']
+    assert rows['EAST'][4:6] == ['100.0', 'nan']
     for sta, vel in [('WEST', 0.0), ('EAST', -10.0)]:
-        assert rows[sta][12] == 'ok'
-        assert int(rows[sta][14]) == n_im - 2
-        assert float(rows[sta][15]) == pytest.approx(vel, abs=0.5)
-        assert float(rows[sta][18]) < 2.0  # rms; common offset is 10 mm
+        assert rows[sta][13] == 'ok'
+        assert int(rows[sta][15]) == n_im - 2
+        assert float(rows[sta][16]) == pytest.approx(vel, abs=0.5)
+        assert float(rows[sta][19]) < 2.0  # rms; common offset is 10 mm
         insar = np.genfromtxt(out / f'ts_{sta}.txt')[:, 2]
         assert np.where(np.isnan(insar))[0].tolist() == [5, 6]
     # Only the masked pixel is blank; relative to the ref area (vel 0)
@@ -628,8 +635,30 @@ def test_script_dateline_masked_ref_and_failed_update(tmp_path, monkeypatch,
     rows = {line.split()[0]: line.split() for line in
             (out / 'stations.txt').read_text().splitlines()
             if not line.startswith('#')}
-    assert int(rows['EAST'][14]) == n_im
-    assert float(rows['EAST'][15]) == pytest.approx(-10.0, abs=0.5)
+    assert int(rows['EAST'][15]) == n_im
+    line = (out / 'ts_EAST.txt').read_text().splitlines()[0]
+    assert line.endswith('; height 100 m (ref 100 m)')
+    assert float(rows['EAST'][16]) == pytest.approx(-10.0, abs=0.5)
+
+
+def test_script_exclude_sta(tmp_path, capsys, script):
+    build_dateline(tmp_path, 30)
+    argv = ['-i', str(tmp_path / 'cum.h5'), '-o', str(tmp_path / 'out'),
+            '--dl_dir', str(tmp_path / 'dl'), '--exclude_sta', 'WEST,XXXX']
+    script.main(argv)
+    out = capsys.readouterr().out
+    assert '1 NGL stations in the area: EAST' in out
+    assert '--exclude_sta station XXXX is not in NGL' in out
+    # Nor used as the reference, which is searched as only EAST is left
+    assert 'No reference station found' in out
+    text = (tmp_path / 'out' / 'stations.txt').read_text()
+    assert '# excluded by --exclude_sta: WEST XXXX' in text
+    assert [line.split()[0] for line in text.splitlines()
+            if not line.startswith('#')] == ['EAST']
+    text = (tmp_path / 'out' / 'ts_EAST.txt').read_text()
+    assert text.splitlines()[0].endswith('; height 100 m')
+    with pytest.raises(ValueError, match='WEST is in --exclude_sta'):
+        script.main(argv + ['--ref_sta', 'WEST'])
 
 
 def test_script_tells_short_period(tmp_path, capsys, script):

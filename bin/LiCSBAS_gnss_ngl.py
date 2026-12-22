@@ -7,6 +7,7 @@ LiCSBAS time series (cum*.h5) in the LOS direction.
    overlaps the InSAR period are selected from the NGL station list, and
    their daily ENU time series (IGS20 tenv3) are downloaded. Downloaded
    files are kept in dl_dir and reused (re-downloaded with --update).
+   Stations given by --exclude_sta are not used.
 2. Days that deviate from the running median of 31 days by more than
    outlier_nsig times the robust std of the deviation in any component are
    removed as outliers (only gross errors by default; the comparison uses
@@ -83,7 +84,8 @@ Outputs in outdir:
   map.png       : stations on the velocity (and the InSAR ref area if
                   InSAR is relative to it), and comparison of velocities
 
-Positive LOS is toward the satellite (same as cum).
+Positive LOS is toward the satellite (same as cum). Heights of stations are
+those above the ellipsoid (as given by NGL), not above sea level.
 
 Please cite the NGL data as
   Blewitt, G., Hammond, W. C., & Kreemer, C. (2018). Harnessing the GPS data
@@ -171,9 +173,9 @@ def read_station(sta, st, steps, dl_dir, t1, t2, args):
     Returns dict; status is 'no_data' if no data, else 'read'.
     """
     r = dict(sta=sta, lon=st['lon'], lat=st['lat'], hgt=st['hgt'],
-             orig=st['orig'], x=-1, y=-1, n_pix=0, los=None, n_outlier=0,
-             status='no_data', stats=None, steps=[], jumps=[],
-             dist_ref=np.nan)
+             above_dem=np.nan, orig=st['orig'], x=-1, y=-1, n_pix=0,
+             los=None, n_outlier=0, status='no_data', stats=None, steps=[],
+             jumps=[], dist_ref=np.nan)
     tenv3 = os.path.join(dl_dir, sta+'.tenv3')
     if (not get_file(gnss_lib.URL_TENV3.format(sta), tenv3, args.update)
             and not os.path.exists(tenv3)):
@@ -354,9 +356,9 @@ def plot_enu(pngfile, r, period):
         labels.append(label)
     axes[0].legend(handles, labels, fontsize=7, loc='upper left',
                    bbox_to_anchor=(0, 1.0), ncol=2)
-    axes[0].set_title(f"{r['sta']} (IGS20, median removed). Numbers: "
-                      'estimated offset ± 1 sigma (mm). Gray band: InSAR '
-                      'period', fontsize=9)
+    axes[0].set_title(f"{r['sta']}, height {r['hgt']:.0f} m (IGS20, median "
+                      'removed). Numbers: estimated offset ± 1 sigma (mm). '
+                      'Gray band: InSAR period', fontsize=9)
     fig.tight_layout()
     fig.savefig(pngfile, dpi=120)
     plt.close(fig)
@@ -411,8 +413,9 @@ def plot_map(pngfile, vel, extent, bbox, res, ref, ref_mode, lat_mid,
               bbox_to_anchor=(0.5, -0.06), ncol=len(keys), frameon=False)
     ax.set_xlim(bbox[0], bbox[1])
     ax.set_ylim(bbox[2], bbox[3])
-    ax.set_title('GNSS stations' + (' and InSAR ref area' if 'area' in keys
-                                    else ''), fontsize=10)
+    ax.set_title('GNSS stations (with ellipsoidal height)'
+                 + (' and InSAR ref area' if 'area' in keys else ''),
+                 fontsize=10)
 
     ax2 = axes[1]
     ok = [s for s, r in res.items() if r['status'] == 'ok'
@@ -435,7 +438,8 @@ def plot_map(pngfile, vel, extent, bbox, res, ref, ref_mode, lat_mid,
     fig.tight_layout()
     names = list(res)
     place_labels(ax, [res[s]['lon'] for s in names],
-                 [res[s]['lat'] for s in names], names, avoid=avoid)
+                 [res[s]['lat'] for s in names],
+                 [f"{s}\n{res[s]['hgt']:.0f} m" for s in names], avoid=avoid)
     if ok:
         place_labels(ax2, vg, vi, ok)
     fig.savefig(pngfile, dpi=120, bbox_inches='tight')
@@ -451,6 +455,9 @@ def run(args):
     os.makedirs(outdir, exist_ok=True)
     os.makedirs(dl_dir, exist_ok=True)
     add_steps = parse_add_steps(args.add_steps)
+    exclude = args.exclude_sta.split(',') if args.exclude_sta else []
+    if args.ref_sta in exclude:
+        raise ValueError(f'--ref_sta {args.ref_sta} is in --exclude_sta')
 
     # Read cum file
     if not os.path.exists(cumfile):
@@ -544,7 +551,13 @@ def run(args):
     for st in stations.values():  # The area may cross the 180 deg meridian
         st['lon'] = gnss_lib.wrap_lon(st['lon'], (lon1+lon2)/2)
     names = gnss_lib.select_stations(stations, *bbox, mjd_im[0], mjd_im[-1])
+    names = [sta for sta in names if sta not in exclude]
     print(f"\n{len(names)} NGL stations in the area: {' '.join(names)}")
+    if exclude:
+        print(f"Excluded by --exclude_sta: {' '.join(exclude)}")
+    for sta in exclude:
+        if sta not in stations:
+            print(f'WARNING: --exclude_sta station {sta} is not in NGL')
     if not names:
         print('No station. Nothing to do.')
         return
@@ -598,6 +611,8 @@ def run(args):
             continue
         r['x'], r['y'] = tools_lib.bl2xy(r['lon'], r['lat'], width, length,
                                          lat1, dlat, lon1, dlon)
+        if 'hgt' in cumh5:
+            r['above_dem'] = r['hgt'] - float(cumh5['hgt'][r['y'], r['x']])
         set_gnss_los(r, los, mjd_im, args.win)
 
         # InSAR (as in cum, referenced later)
@@ -633,7 +648,7 @@ def run(args):
         print('\nOnly 1 station to compare. Search a reference station '
               f'without InSAR within {args.ref_search_km} km of the ref '
               'area...')
-        cands = [s for s in stations if s not in usable
+        cands = [s for s in stations if s not in usable + exclude
                  and stations[s]['mjd1'] <= mjd_im[0] + 60
                  and stations[s]['mjd2'] >= mjd_im[-1] - 60]
         dist = {s: gnss_lib.dist_km(stations[s]['lon'], stations[s]['lat'],
@@ -769,6 +784,9 @@ def run(args):
         else:
             line1 = (f'{sta} LOS; GNSS in IGS20, InSAR relative to its ref '
                      f'area ({dist_area:.1f} km)')
+        line1 += f"; height {r['hgt']:.0f} m"
+        if ref is not None:
+            line1 += f" (ref {rr['hgt']:.0f} m)"
         trend = '' if ref else f" and {s['trend']:+.1f} mm/yr"
         line2 = (f"InSAR: median of {r['n_pix']} px within {args.radius:.0f} "
                  'm. Both 0 at the first epoch, then GNSS shifted by '
@@ -822,6 +840,13 @@ def run(args):
         print(f'# radius {args.radius} m, win +-{args.win} days, step_win '
               f'{args.step_win} days, step_thre {args.step_thre} mm, '
               f'step_nsig {args.step_nsig}, GSI offset dates {gsi}', file=f)
+        print(f"# excluded by --exclude_sta: {' '.join(exclude) or 'none'}",
+              file=f)
+        print('# hgt: ellipsoidal height (m, not above sea level); '
+              'above_dem: hgt minus hgt of the cum file (DEM) at the nearest '
+              'pixel (m), which is the height above the ground if the DEM is '
+              'ellipsoidal too (e.g. large on a building), nan outside the '
+              'area or without DEM', file=f)
         print('# n_pix: InSAR pixels within radius; n_outlier: GNSS days '
               'removed as outliers; dist_ref: km to ref station; n_epoch: '
               'common epochs; offset (mm) and trend (mm/yr): shift added to '
@@ -831,16 +856,17 @@ def run(args):
               'data in the period; outside not in the area of cum; no_insar '
               f'no valid pixel within radius; short <{MIN_N} common epochs '
               f'or spanning <{MIN_SPAN:g} years (not compared)', file=f)
-        print('# sta orig lon lat hgt x y n_pix losE losN losU n_outlier '
-              'status dist_ref n_epoch vel_insar vel_gnss dvel rms corr '
-              'offset trend', file=f)
+        print('# sta orig lon lat hgt above_dem x y n_pix losE losN losU '
+              'n_outlier status dist_ref n_epoch vel_insar vel_gnss dvel rms '
+              'corr offset trend', file=f)
         for sta, r in res.items():
             le, ln, lu = r['los'] if r['los'] else (np.nan,)*3
             s = r['stats'] if r['stats'] else dict(
                 n=0, vel_insar=np.nan, vel_gnss=np.nan, dvel=np.nan,
                 rms=np.nan, corr=np.nan, offset=np.nan, trend=np.nan)
             print(f"{sta} {r['orig'] or '-'} {r['lon']:.5f} {r['lat']:.5f} "
-                  f"{r['hgt']:.1f} {r['x']} {r['y']} {r['n_pix']} "
+                  f"{r['hgt']:.1f} {r['above_dem']:.1f} "
+                  f"{r['x']} {r['y']} {r['n_pix']} "
                   f"{le:.4f} {ln:.4f} {lu:.4f} {r['n_outlier']} "
                   f"{r['status']} {r['dist_ref']:.1f} {s['n']} "
                   f"{s['vel_insar']:.2f} {s['vel_gnss']:.2f} "
@@ -902,11 +928,13 @@ def run(args):
              ref, ref_mode, lat_mid, refbox)
 
     # Summary
-    print(f"\n{'sta':5s} {'status':9s} {'n_pix':>6s} {'distref':>7s} "
+    print(f"\n{'sta':5s} {'status':9s} {'hgt':>6s} {'n_pix':>6s} "
+          f"{'distref':>7s} "
           f"{'vInSAR':>7s} {'vGNSS':>7s} {'dvel':>6s} {'rms':>6s} "
           f"{'corr':>6s}")
     for sta, r in res.items():
-        line = f"{sta:5s} {r['status']:9s} {r['n_pix']:6d}"
+        line = (f"{sta:5s} {r['status']:9s} {r['hgt']:6.1f} "
+                f"{r['n_pix']:6d}")
         if r['stats']:
             s = r['stats']
             line += (f" {r['dist_ref']:7.1f} {s['vel_insar']:7.2f} "
@@ -958,6 +986,9 @@ def parse_args(argv):
     addarg('--margin', type=float, default=0.,
            help='Margin (deg) around the cum area to select stations '
                 '(default: %(default)s)')
+    addarg('--exclude_sta', default=None,
+           help='Stations not to use, STA,STA,... (neither compared nor used '
+                'as the reference), e.g. with a known problem')
     refgrp = parser.add_mutually_exclusive_group()
     refgrp.add_argument(
         '-r', '--ref_area', default=None,
