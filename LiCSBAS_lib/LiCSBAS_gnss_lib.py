@@ -20,7 +20,7 @@ Reference for the NGL data:
   explosion for interdisciplinary science. Eos, 99.
   https://doi.org/10.1029/2018EO104623
 
-v1.0.0 20261210 Yu Morishita
+v1.0.0 20261222 Yu Morishita
 """
 import datetime as dt
 import math
@@ -78,6 +78,11 @@ def yymmmdd2mjd(s):
 def mjd2yr(mjd):
     """Decimal year (365.25-day years from 2000-01-01)."""
     return 2000.0 + (np.asarray(mjd, dtype=np.float64) - 51544)/365.25
+
+
+def wrap_lon(lon, center):
+    """lon shifted by a multiple of 360 to within +-180 of center."""
+    return lon - 360*round((lon - center)/360)
 
 
 def read_holdings(file):
@@ -228,6 +233,9 @@ def find_outliers(y, half=15, nsig=10.0):
     Outliers in y (sorted by time): |y - running median of 2*half+1
     samples| > nsig * robust std (1.4826*MAD) of the deviation. A centered
     running median follows steps, so samples next to a step are kept.
+    It does not follow a step (e.g. an earthquake) within the last or first
+    ~half/2 samples, so samples there are kept if at least 3 of them
+    (including itself) agree with each other within the threshold.
     Returns bool array (True for outliers). NaN is not an outlier.
     """
     y = np.asarray(y, dtype=np.float64)
@@ -241,7 +249,13 @@ def find_outliers(y, half=15, nsig=10.0):
         pad, 2*half+1), axis=1)
     r = v - med
     sd = 1.4826*np.median(np.abs(r - np.median(r)))
-    out[np.where(ok)[0]] = np.abs(r) > nsig*sd
+    bad = np.abs(r) > nsig*sd
+    n_end = (half+1)//2
+    for end in (slice(None, n_end), slice(-n_end, None)):
+        w = v[end]
+        n_agree = (np.abs(w[:, None] - w) <= nsig*sd).sum(axis=0)
+        bad[end] &= n_agree < 3
+    out[np.where(ok)[0]] = bad
     return out
 
 
@@ -261,6 +275,19 @@ def remove_outliers(ts, half=15, nsig=10.0):
     return tsc, int(bad.sum())
 
 
+def group_steps(mjd, step_mjds):
+    """
+    Group the step dates that have no data (at mjd) between them. Their
+    offsets cannot be separated, so they have to be estimated as one step.
+    Returns a list of lists of dates, sorted.
+    """
+    step_mjds = sorted(set(int(s) for s in step_mjds))
+    groups = {}
+    for s, n in zip(step_mjds, np.searchsorted(np.sort(mjd), step_mjds)):
+        groups.setdefault(int(n), []).append(s)  # n: number of data before
+    return list(groups.values())
+
+
 def estimate_steps(mjd, y, step_mjds, win=365, min_n=10, targets=None):
     """
     Estimate the offset at each step date in y (one component), or only at
@@ -269,7 +296,7 @@ def estimate_steps(mjd, y, step_mjds, win=365, min_n=10, targets=None):
         a + b*t + annual + semiannual + sum_j d_j*H(t - t_j)
     where j runs over all steps inside the window (other steps are estimated
     together so that they do not bias the offset). H is 1 from the step day.
-    step_mjds must be unique.
+    step_mjds must have data between them (see group_steps).
     Returns offsets and 1-sigma (formal error scaled by the residual rms;
     underestimated for colored noise). NaN where fewer than min_n data are
     on either side of the step or the fit is singular (and where not
@@ -325,11 +352,12 @@ def empirical_sigma(mjd, y, step_mjds, win=365, min_n=10, every=15,
     ok = np.isfinite(y)
     if ok.sum() < 2*min_n:
         return np.nan
+    firsts = [g[0] for g in group_steps(mjd[ok], known)]
     offs = []
     for f in range(int(mjd[ok].min()) + every, int(mjd[ok].max()), every):
         if known.size and np.abs(known - f).min() <= ex_days:
             continue
-        ks = sorted([int(s) for s in known if abs(s - f) <= win] + [f])
+        ks = sorted([s for s in firsts if abs(s - f) <= win] + [f])
         i = ks.index(f)
         off, _ = estimate_steps(mjd, y, ks, win, min_n, targets=[i])
         if np.isfinite(off[i]):
@@ -352,16 +380,24 @@ def correct_steps(ts, steps, win=365, thre=2.0, nsig=3.0, min_n=10,
     Earthquake steps are estimated (as nuisance parameters, and for the
     record) but never removed, because they are real deformation. A date
     with an earthquake and another type of step is not corrected either.
+    Steps without data between them (e.g. in a gap of the data) are treated
+    as one step in the same way, at the first date.
 
     ts    : dict from read_tenv3
     steps : [(mjd, type, info), ...]
     Returns a corrected copy of ts and a list of records
       dict(mjd, types, info, comp, offset, sigma, sigma_formal, sigma_emp,
            applied).
+    info has the dates (yyyymmdd) if the step consists of several dates.
     """
     dates = {}
-    for mjd, typ, info in steps:
-        dates.setdefault(int(mjd), []).append((typ, info))
+    for group in group_steps(ts['mjd'], [s[0] for s in steps]):
+        for mjd, typ, info in sorted(steps, key=lambda s: s[0]):
+            if mjd not in group:
+                continue
+            if len(group) > 1:
+                info = f'{mjd2date(mjd):%Y%m%d} {info}'.strip()
+            dates.setdefault(group[0], []).append((typ, info))
     step_mjds = sorted(dates)
     tsc = dict(ts)
     records = []

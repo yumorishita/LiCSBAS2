@@ -29,7 +29,10 @@ LiCSBAS time series (cum*.h5) in the LOS direction.
    least squares, using the data within +-step_win days of the step and a
    model of
      a + b*t + annual + semiannual + a step at each step date in the window
-   (at least 10 days on each side of the step are needed). An offset is
+   (at least 10 days on each side of the step are needed). Steps without
+   data between them (e.g. in a gap of the data) are treated as one step,
+   as an earthquake if any of them is. If two steps are only a few days
+   apart, the offset of each is poorly determined. An offset is
    significant if |offset| >= step_thre and >= step_nsig*sigma, where
    sigma is the larger of
    - the formal error scaled by the rms of the residuals, and
@@ -51,7 +54,9 @@ LiCSBAS time series (cum*.h5) in the LOS direction.
    pixels as uncertainty.
 6. InSAR and GNSS are referenced to a reference station and compared after
    GNSS is aligned to InSAR by the mean difference over the common epochs
-   (the two have different zeros).
+   (the two have different zeros). Stations with fewer than 10 common
+   epochs, or with common epochs spanning less than 2 years, are not
+   compared (status short), because the velocity is not reliable.
    - Reference station with InSAR: both InSAR and GNSS are differences from
      the station, so the reference area of InSAR and the frame of GNSS
      cancel out. auto uses the station nearest to the InSAR ref area among
@@ -170,14 +175,15 @@ def read_station(sta, st, steps, dl_dir, t1, t2, args):
              status='no_data', stats=None, steps=[], jumps=[],
              dist_ref=np.nan)
     tenv3 = os.path.join(dl_dir, sta+'.tenv3')
-    if not get_file(gnss_lib.URL_TENV3.format(sta), tenv3, args.update):
+    if (not get_file(gnss_lib.URL_TENV3.format(sta), tenv3, args.update)
+            and not os.path.exists(tenv3)):
         return r
     try:
         ts = gnss_lib.read_tenv3(tenv3)
     except (ValueError, IndexError):
         print(f'WARNING: Could not read {tenv3}')
         return r
-    r['lon'], r['lat'] = ts['lon'], ts['lat']
+    r['lon'], r['lat'] = gnss_lib.wrap_lon(ts['lon'], st['lon']), ts['lat']
     sel = (ts['mjd'] >= t1) & (ts['mjd'] <= t2)
     if sel.sum() < 2:
         return r
@@ -470,8 +476,8 @@ def run(args):
         mask = cumh5['mask'][()]
         valid &= np.isfinite(mask) & (mask != 0)
 
-    # InSAR ref area (refarea of cum, or given): InSAR there (subtracted,
-    # so that InSAR is relative to it) and LOS vector
+    # InSAR ref area (refarea of cum, or given): InSAR there (subtracted
+    # unless the ref station has InSAR) and LOS vector
     if args.ref_area or args.ref_geo:
         if args.ref_area:
             rng = tools_lib.read_range(args.ref_area, width, length)
@@ -502,9 +508,13 @@ def run(args):
                                axis=1)
     print(f'InSAR ref area: {refarea} ({ref_src}), {ref_lon:.4f}E '
           f'{ref_lat:.4f}N, {rv.sum()} valid pixels')
-    if not np.isfinite(insar_refarea).any():
+    n_noref = int(np.isnan(insar_refarea).sum())
+    if n_noref == n_im:
         print(f'WARNING: No data in the ref area {refarea}')
-    insar_refarea = np.where(np.isfinite(insar_refarea), insar_refarea, 0)
+        insar_refarea = np.zeros(n_im)
+    elif n_noref:
+        print(f'WARNING: No data in the ref area at {n_noref} epochs. They '
+              'are not compared unless the ref station has InSAR.')
     ryy, rxx = np.mgrid[ry1:ry2, rx1:rx2]
     los_refarea = los_vector(E, N, U, ryy.ravel(), rxx.ravel())
     if los_refarea is None:
@@ -531,6 +541,8 @@ def run(args):
         if not get_file(url, file, args.update) and not os.path.exists(file):
             raise OSError(f'Could not download {url}')
     stations = gnss_lib.read_holdings(holdfile)
+    for st in stations.values():  # The area may cross the 180 deg meridian
+        st['lon'] = gnss_lib.wrap_lon(st['lon'], (lon1+lon2)/2)
     names = gnss_lib.select_stations(stations, *bbox, mjd_im[0], mjd_im[-1])
     print(f"\n{len(names)} NGL stations in the area: {' '.join(names)}")
     if not names:
@@ -588,12 +600,12 @@ def run(args):
                                          lat1, dlat, lon1, dlon)
         set_gnss_los(r, los, mjd_im, args.win)
 
-        # InSAR, relative to the InSAR ref area
+        # InSAR (as in cum, referenced later)
         y1, y2, x1, x2 = ys.min(), ys.max()+1, xs.min(), xs.max()+1
         v = np.zeros((y2-y1, x2-x1), dtype=bool)
         v[ys-y1, xs-x1] = valid[ys, xs]
         ts_i, sig_i, r['n_pix'] = gnss_lib.median_ts(cum[:, y1:y2, x1:x2], v)
-        r['insar'] = ts_i - insar_refarea
+        r['insar'] = ts_i
         r['insar_sig'] = sig_i
         if r['n_pix']:
             r['vel_map'] = float(np.median(vel[ys, xs][valid[ys, xs]]))
@@ -690,6 +702,8 @@ def run(args):
         if ref_mode == 'insar':
             insar = insar - rr['insar']
             insar_sig = np.hypot(insar_sig, rr['insar_sig'])
+        else:
+            insar = insar - insar_refarea
         if ref is not None:
             gnss = gnss - rr['gnss']
             gnss_sig = np.hypot(gnss_sig, rr['gnss_sig'])
@@ -813,6 +827,10 @@ def run(args):
               'common epochs; offset (mm) and trend (mm/yr): shift added to '
               'GNSS to align to InSAR after both are set to 0 at the first '
               'common epoch', file=f)
+        print('# status: ok compared; ref reference station; no_data no GNSS '
+              'data in the period; outside not in the area of cum; no_insar '
+              f'no valid pixel within radius; short <{MIN_N} common epochs '
+              f'or spanning <{MIN_SPAN:g} years (not compared)', file=f)
         print('# sta orig lon lat hgt x y n_pix losE losN losU n_outlier '
               'status dist_ref n_epoch vel_insar vel_gnss dvel rms corr '
               'offset trend', file=f)
@@ -841,6 +859,8 @@ def run(args):
               f'|offset| >= {args.step_thre} mm and >= {args.step_nsig}*sigma '
               'and the date has no earthquake step. nan: <10 days on a side',
               file=f)
+        print('# Dates without data between them are treated as one step '
+              '(at the first date, all dates in info)', file=f)
         print('# sigma = max(sigma_formal, sigma_emp). sigma_formal: formal '
               'error scaled by residual rms; sigma_emp: robust std of offsets '
               'estimated at dates without steps (per station and component)',
@@ -868,7 +888,11 @@ def run(args):
     if ref_mode == 'insar':
         vel_plot = vel_plot - rr['vel_map']
     else:
-        vel_plot = vel_plot - np.nanmean(vel_plot[ry1:ry2, rx1:rx2])
+        # Mean of all pixels if the ref area is masked
+        vel_ref = vel[ry1:ry2, rx1:rx2].ravel()
+        vel_ref = vel_ref[rv if rv.any() else np.isfinite(vel_ref)]
+        if vel_ref.size:
+            vel_plot = vel_plot - vel_ref.mean()
     extent = [lon1-dlon/2, lon2+dlon/2, lat2+dlat/2, lat1-dlat/2]
     pad = 0.02  # include a ref station outside the area, with a margin
     if ref is not None:
@@ -889,6 +913,12 @@ def run(args):
                      f"{s['vel_gnss']:7.2f} {s['dvel']:6.2f} {s['rms']:6.2f} "
                      f"{s['corr']:6.2f}")
         print(line)
+    short = [sta for sta, r in res.items() if r['status'] == 'short']
+    if short:
+        print(f"\nWARNING: {len(short)} stations are not compared (status "
+              f'short) because InSAR and GNSS have fewer than {MIN_N} common '
+              f'epochs or these span less than {MIN_SPAN:g} years: '
+              f"{' '.join(short)}")
     n_app = sum(rec['applied'] for rec in offsets)
     print(f'\n{n_app} offsets removed (see offsets.txt and enu_*.png)')
     if jumps:
@@ -909,7 +939,7 @@ def run(args):
     print(f'\nOutput directory: {outdir}')
 
 
-def parse_args(argv=None):
+def parse_args(argv):
     parser = argparse.ArgumentParser(
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -921,7 +951,10 @@ def parse_args(argv=None):
            help='Output directory (default: gnss_ngl in the dir of input)')
     addarg('--dl_dir', default=None,
            help='Directory for downloaded NGL files, can be shared among '
-                'tracks (default: download in outdir)')
+                'tracks. Do not run tracks in parallel while files are '
+                'downloaded (first run or --update), because they may '
+                'break the files of each other '
+                '(default: download in outdir)')
     addarg('--margin', type=float, default=0.,
            help='Margin (deg) around the cum area to select stations '
                 '(default: %(default)s)')
@@ -934,7 +967,8 @@ def parse_args(argv=None):
     refgrp.add_argument(
         '--ref_geo', default=None,
         help='InSAR ref area in geographical coordinates, '
-             'lon1/lon2/lat1/lat2 (default: refarea in the cum file)')
+             'lon1/lon2/lat1/lat2 (e.g. -77.1/-77.0/38.0/38.1) '
+             '(default: refarea in the cum file)')
     addarg('--ref_sta', default='auto',
            help='Reference station. A station without InSAR (outside the '
                 'area or masked) is used for GNSS only, with InSAR relative '
@@ -962,7 +996,8 @@ def parse_args(argv=None):
            help='Additional steps known to exist, STA:YYYYMMDD,... '
                 '(e.g. J365:20190301,J337:20200115). They are removed '
                 'without the significance test (but not at the date of an '
-                'earthquake step)')
+                'earthquake step). Avoid dates within a few days of another '
+                'step in offsets.txt, where the offset is poorly determined')
     addarg('--step_win', type=int, default=365,
            help='Half window (days) to fit an offset at a step '
                 '(default: %(default)s)')
@@ -983,6 +1018,12 @@ def parse_args(argv=None):
     addarg('--nomask', action='store_true', help='Do not apply mask')
     addarg('--update', action='store_true',
            help='Download NGL (and GSI) files again even if they exist')
+    # argparse of python<3.14 takes a negative longitude as an option
+    argv = list(argv)
+    if '--ref_geo' in argv[:-1]:
+        i = argv.index('--ref_geo')
+        if re.match(r'-[\d.]', argv[i+1]):
+            argv[i:i+2] = [f'--ref_geo={argv[i+1]}']
     return parser.parse_args(argv)
 
 
@@ -992,7 +1033,7 @@ def main(argv=None):
 
     start = time.time()
     prog = os.path.basename(sys.argv[0])
-    print(f'\n{prog} ver1.0.0 20261214 Y. Morishita')
+    print(f'\n{prog} ver1.0.0 20261222 Y. Morishita')
     print(f"{prog} {' '.join(argv)}\n")
 
     run(args)

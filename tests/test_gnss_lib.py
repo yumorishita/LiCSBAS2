@@ -1,5 +1,6 @@
 """Tests for LiCSBAS_gnss_lib and LiCSBAS_gnss_ngl.py (offline, no network)."""
 import datetime as dt
+import importlib.util
 
 import h5py
 import numpy as np
@@ -190,6 +191,40 @@ def test_correct_steps_keeps_earthquake_steps():
     np.testing.assert_array_equal(ts['u'], y)  # input not modified
 
 
+def test_group_steps():
+    mjd = [1, 2, 3, 10, 11]
+    assert gnss_lib.group_steps(mjd, [10, 3, 5, 4, 4, 11, 2]) == \
+        [[2], [3], [4, 5, 10], [11]]
+    assert gnss_lib.group_steps(mjd, []) == []
+
+
+@pytest.mark.parametrize('typ, applied', [(3, True), (2, False)])
+def test_correct_steps_merges_steps_in_gap(typ, applied):
+    """Steps without data between them are estimated as one step, which is
+    an earthquake if any of them is, and do not disturb other steps."""
+    mjd, y = synth_series()
+    t1, t2, t3 = mjd[500], mjd[508], mjd[700]
+    y = y + 30.0*(mjd >= t1) + 10.0*(mjd >= t3)
+    ok = (mjd < t1) | (mjd >= mjd[515])
+    ts = {'mjd': mjd[ok], 'e': y[ok], 'n': y[ok], 'u': y[ok]}
+    # Not sorted
+    steps = [(t3, 1, 'Receiver'), (t2, typ, 'info2'), (t1, 1, 'Antenna')]
+    tsc, recs = gnss_lib.correct_steps(ts, steps)
+    recs = [r for r in recs if r['comp'] == 'u']
+    assert [r['mjd'] for r in recs] == [t1, t3]
+    assert recs[0]['types'] == sorted([1, typ])
+    assert recs[0]['info'] == (f'{gnss_lib.mjd2date(t1):%Y%m%d} Antenna; '
+                               f'{gnss_lib.mjd2date(t2):%Y%m%d} info2')
+    assert recs[1]['info'] == 'Receiver'
+    np.testing.assert_allclose([r['offset'] for r in recs], [30.0, 10.0],
+                               atol=0.7)
+    assert np.isfinite(recs[0]['sigma_emp'])
+    assert [r['applied'] for r in recs] == [applied, True]
+    left = 0.0 if applied else 30.0
+    d = tsc['u'] - (y[ok] - 30.0*(ts['mjd'] >= t1) - 10.0*(ts['mjd'] >= t3))
+    assert np.median(d[ts['mjd'] >= t3]) == pytest.approx(left, abs=1.0)
+
+
 def test_empirical_sigma():
     rng = np.random.default_rng(3)
     mjd = np.arange(3000) + gnss_lib.date2mjd(20150101)
@@ -245,6 +280,24 @@ def test_remove_outliers_keeps_step():
     assert n_out == 3
     assert mjd[600] in tsc['mjd'] and mjd[599] in tsc['mjd']
     assert mjd[100] not in tsc['mjd'] and mjd[900] not in tsc['mjd']
+
+
+@pytest.mark.parametrize('n_after', [3, 5, 8, 12])
+@pytest.mark.parametrize('at_end', [True, False])
+def test_find_outliers_keeps_step_at_ends(n_after, at_end):
+    """A step in the last (or first) days is kept, but not single days."""
+    _, y = synth_series(amp=0., noise=2.0)
+    y[-n_after:] += 200.0
+    y[[0, 3, 700]] += 200.0
+    y = y if at_end else y[::-1]
+    i_out = [0, 3, 700] if at_end else [len(y)-701, len(y)-4, len(y)-1]
+    assert np.where(gnss_lib.find_outliers(y))[0].tolist() == i_out
+
+
+def test_wrap_lon():
+    assert gnss_lib.wrap_lon(-179.5, 179.75) == 180.5
+    assert gnss_lib.wrap_lon(179.5, -180.25) == -180.5
+    assert gnss_lib.wrap_lon(135.731, 139.0) == 135.731
 
 
 def test_detect_jumps_date_and_exclude():
@@ -475,3 +528,123 @@ def test_gnss_ngl_script(tmp_path, run_script):
     assert vel_insar == pytest.approx(vup[y, x]*U, abs=0.5)
     assert vel_gnss == pytest.approx(vel_insar, abs=0.5)
     assert (out2 / 'ts_STA1.png').exists() and (out2 / 'enu_FAR2.png').exists()
+
+
+@pytest.fixture(scope='module')
+def script(repo_root):
+    """LiCSBAS_gnss_ngl.py as a module, to run it in the process."""
+    spec = importlib.util.spec_from_file_location(
+        'LiCSBAS_gnss_ngl', repo_root / 'bin' / 'LiCSBAS_gnss_ngl.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def build_dateline(path, n_im):
+    """
+    cum.h5 across the 180 deg meridian with n_im epochs every 36 days, and
+    NGL files in path/dl. The ref area (pixel 0, 0) is masked and has no
+    data at the epochs 5 and 6. InSAR has a common offset in each epoch.
+    """
+    rng = np.random.default_rng(2)
+    length, width = 40, 60
+    lat1, dlat, lon1, dlon = -17.0, -0.001, 179.97, 0.001
+    mjd_im = gnss_lib.date2mjd(20180105) + 36*np.arange(n_im)
+    tyr = (mjd_im - mjd_im[0])/365.25
+    vel = np.zeros((length, width), np.float32)
+    vel[20:, :] = -10.0
+    common = rng.normal(0, 10, n_im)
+    common[0] = 0
+    cum = (vel*tyr[:, None, None] + common[:, None, None]
+           + rng.normal(0, 0.5, (n_im, length, width))).astype(np.float32)
+    cum[[5, 6], 0, 0] = np.nan
+    mask = np.ones((length, width), np.float32)
+    mask[0, 0] = 0
+    with h5py.File(path / 'cum.h5', 'w') as f:
+        for key, val in [
+                ('cum', cum), ('vel', vel), ('mask', mask),
+                ('imdates', np.array([int(f'{gnss_lib.mjd2date(m):%Y%m%d}')
+                                      for m in mjd_im], dtype=np.int32)),
+                ('refarea', '0:1/0:1'), ('corner_lat', lat1),
+                ('corner_lon', lon1), ('post_lat', dlat), ('post_lon', dlon),
+                ('E.geo', np.zeros_like(vel)), ('N.geo', np.zeros_like(vel)),
+                ('U.geo', np.ones_like(vel))]:
+            f.create_dataset(key, data=val)
+    dl = path / 'dl'
+    dl.mkdir()
+    mjd = np.arange(mjd_im[0]-200, mjd_im[-1]+200)
+    rows = []
+    # WEST at 179.98, EAST at 180.02 = -179.98
+    for sta, x, y in [('WEST', 10, 10), ('EAST', 50, 30)]:
+        lat, lon = lat1 + y*dlat, lon1 + x*dlon
+        lon = lon if lon <= 180 else lon - 360
+        u = vel[y, x]*(mjd - mjd[0])/365.25 + rng.normal(0, 2, len(mjd))
+        write_tenv3(dl / f'{sta}.tenv3', sta, mjd, 0*u, 0*u, u, lat, lon)
+        rows.append((sta, lat, lon, gnss_lib.mjd2date(mjd[0]),
+                     gnss_lib.mjd2date(mjd[-1]), None))
+    write_holdings(dl / 'DataHoldings.txt', rows)
+    (dl / 'steps.txt').write_text('')
+
+
+def test_script_dateline_masked_ref_and_failed_update(tmp_path, monkeypatch,
+                                                      capsys, script):
+    """Area across the 180 deg meridian, relative to a masked ref area
+    without data at 2 epochs, with --update while the server is down."""
+    n_im = 30
+    build_dateline(tmp_path, n_im)
+    monkeypatch.setattr(script.tools_lib, 'download_data',
+                        lambda url, file: False)
+    vel_map = []
+    plot_map = script.plot_map
+
+    def plot_map_spy(pngfile, vel, *args):
+        vel_map.append(vel)
+        plot_map(pngfile, vel, *args)
+
+    monkeypatch.setattr(script, 'plot_map', plot_map_spy)
+    out = tmp_path / 'out'
+    script.main(['-i', str(tmp_path / 'cum.h5'), '-o', str(out), '--dl_dir',
+                 str(tmp_path / 'dl'), '--ref_sta', 'none', '--update'])
+    assert 'No data in the ref area at 2 epochs' in capsys.readouterr().out
+    rows = {line.split()[0]: line.split() for line in
+            (out / 'stations.txt').read_text().splitlines()
+            if not line.startswith('#')}
+    assert set(rows) == {'WEST', 'EAST'}
+    assert float(rows['EAST'][2]) == pytest.approx(180.02)
+    for sta, vel in [('WEST', 0.0), ('EAST', -10.0)]:
+        assert rows[sta][12] == 'ok'
+        assert int(rows[sta][14]) == n_im - 2
+        assert float(rows[sta][15]) == pytest.approx(vel, abs=0.5)
+        assert float(rows[sta][18]) < 2.0  # rms; common offset is 10 mm
+        insar = np.genfromtxt(out / f'ts_{sta}.txt')[:, 2]
+        assert np.where(np.isnan(insar))[0].tolist() == [5, 6]
+    # Only the masked pixel is blank; relative to the ref area (vel 0)
+    assert np.isnan(vel_map[0]).sum() == 1
+    assert np.nanmin(vel_map[0]) == -10 and np.nanmax(vel_map[0]) == 0
+
+    # With an InSAR ref station the ref area cancels out: all epochs used
+    script.main(['-i', str(tmp_path / 'cum.h5'), '-o', str(out), '--dl_dir',
+                 str(tmp_path / 'dl'), '--ref_sta', 'WEST'])
+    rows = {line.split()[0]: line.split() for line in
+            (out / 'stations.txt').read_text().splitlines()
+            if not line.startswith('#')}
+    assert int(rows['EAST'][14]) == n_im
+    assert float(rows['EAST'][15]) == pytest.approx(-10.0, abs=0.5)
+
+
+def test_script_tells_short_period(tmp_path, capsys, script):
+    build_dateline(tmp_path, 18)  # 1.7 years
+    script.main(['-i', str(tmp_path / 'cum.h5'), '-o', str(tmp_path / 'out'),
+                 '--dl_dir', str(tmp_path / 'dl')])
+    text = capsys.readouterr().out
+    assert '2 stations are not compared (status short)' in text
+    assert 'span less than 2 years: EAST WEST' in text
+
+
+def test_parse_args_negative_lon(script):
+    area = '-77.1/-77.0/38.0/38.1'
+    for argv in [['--ref_geo', area], [f'--ref_geo={area}'],
+                 ['--nomask', '--ref_geo', area, '--radius', '50']]:
+        assert script.parse_args(argv).ref_geo == area
+    with pytest.raises(SystemExit):
+        script.parse_args(['--ref_geo', '--nomask'])
