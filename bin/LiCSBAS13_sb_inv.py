@@ -54,7 +54,7 @@ Outputs in TS_GEOCml*/ :
 =====
 Usage
 =====
-LiCSBAS13_sb_inv.py -d ifgdir [-t tsadir] [--inv_alg LS|WLS] [--mem_size float] [--gamma float] [--n_para int] [--n_unw_r_thre float] [--keep_incfile] [--gpu]
+LiCSBAS13_sb_inv.py -d ifgdir [-t tsadir] [--inv_alg LS|WLS] [--mem_size float] [--gamma float] [--n_para int] [--n_para_gap int] [--n_unw_r_thre float] [--keep_incfile] [--gpu]
 
  -d  Path to the GEOCml* dir containing stack of unw data
  -t  Path to the output TS_GEOCml* dir.
@@ -65,6 +65,9 @@ LiCSBAS13_sb_inv.py -d ifgdir [-t tsadir] [--inv_alg LS|WLS] [--mem_size float] 
  --mem_size   Max memory size for each patch in MB. (Default: 8000)
  --gamma      Gamma value for NSBAS inversion (Default: 0.0001)
  --n_para     Number of parallel processing (Default: # of usable CPU-1)
+ --n_para_gap Maximum workers for CPU gap counting only (default: --n_para).
+              Set to 1 to avoid forking at this stage and process at most
+              25000 retained pixels at a time. Does not change inversion workers.
  --n_unw_r_thre
      Threshold of n_unw (number of used unwrap data)
      (Note this value is ratio to the number of images; i.e., 1.5*n_im)
@@ -111,7 +114,7 @@ def main(argv=None):
     print("{} {}".format(os.path.basename(argv[0]), ' '.join(argv[1:])), flush=True)
 
     ## For parallel processing
-    global n_para_gap, G, Aloop, unwpatch, imdates, incdir, ifgdir, length, width,\
+    global G, Aloop, unwpatch, imdates, incdir, ifgdir, length, width,\
         coef_r2m, ifgdates, ref_unw, cycle, keep_incfile, resdir, restxtfile, \
         cmap_vel, cmap_wrap, wavelength
 
@@ -124,6 +127,7 @@ def main(argv=None):
 
     n_para = max(tools_lib.get_n_cpu_avail()-1, 1)
 
+    n_para_gap = None
     memory_size = 8000
     gamma = 0.0001
     n_unw_r_thre = []
@@ -142,7 +146,7 @@ def main(argv=None):
             opts, args = getopt.getopt(argv[1:], "hd:t:",
                                        ["help",  "mem_size=", "gamma=",
                                         "n_unw_r_thre=", "keep_incfile",
-                                        "inv_alg=", "n_para=", "gpu"])
+                                        "inv_alg=", "n_para=", "n_para_gap=", "gpu"])
         except getopt.error as msg:
             raise Usage(msg)
         for o, a in opts:
@@ -165,6 +169,13 @@ def main(argv=None):
                 inv_alg = a
             elif o == '--n_para':
                 n_para = int(a)
+            elif o == '--n_para_gap':
+                try:
+                    n_para_gap = int(a)
+                except ValueError:
+                    raise Usage('--n_para_gap must be a positive integer')
+                if n_para_gap < 1:
+                    raise Usage('--n_para_gap must be a positive integer')
             elif o == '--gpu':
                 gpu = True
 
@@ -576,34 +587,8 @@ def main(argv=None):
                 del unwpatch_cp, Aloop_cp
 
             else:
-                ### Determine n_para
-                n_pt_patch_min = 1000
-                if n_pt_patch_min*n_para > n_pt_unnan:
-                    ## Too much n_para
-                    n_para_gap = int(np.floor(n_pt_unnan/n_pt_patch_min))
-                    if n_para_gap == 0: n_para_gap = 1
-                else:
-                    n_para_gap = n_para
-
-                print('  with {} parallel processing...'.format(n_para_gap),
-                      flush=True)
-
-                ### Devide unwpatch by n_para for parallel processing
-                _n_loop = Aloop.shape[0] if len(Aloop) != 0 else 0
-                ### At peak count_gaps_wrapper holds ns_loop4ifg
-                ### (n_ifg, n_pt) int32, two int8 temporaries of (n_pt, n_loop)
-                ### each, bool_loop (n_loop, n_pt) and _gap_patch (n_im-1, n_pt)
-                _mem_per_worker_mb = ((4*n_ifg + 3*_n_loop + n_im)*
-                    np.ceil(n_pt_unnan/n_para_gap)/2**20)
-                _result = np.array(
-                    tools_lib.run_pool(count_gaps_wrapper, range(n_para_gap),
-                                       n_para_gap,
-                                       mem_per_worker_mb=_mem_per_worker_mb),
-                    dtype=object)
-
-                ns_gap_patch[ix_unnan_pt] = np.hstack(_result[:, 0]) #n_pt
-                gap_patch[:, ix_unnan_pt] = np.hstack(_result[:, 1]) #n_im-1, n_pt
-                ns_ifg_noloop_patch[ix_unnan_pt] = np.hstack(_result[:, 2])
+                count_gaps_cpu(ix_unnan_pt, ns_gap_patch, gap_patch,
+                               ns_ifg_noloop_patch, n_para, n_para_gap)
 
             ### maxTlen
             _maxTlen = np.zeros((n_pt_unnan), dtype=np.float32) #temporaly
@@ -848,9 +833,37 @@ def main(argv=None):
 
 
 #%%
+def count_gaps_cpu(valid, n_gap, gap, n_ifg_noloop, n_para, n_para_gap):
+    """Count gaps in the retained pixels and scatter each chunk back in order."""
+    global n_gap_chunks
+    n_pt, n_ifg = unwpatch.shape
+    n_im = G.shape[1] + 1
+    # Preserve the default of one chunk per worker and at least 1000
+    # pixels per worker. Explicit serial mode bounds the temporary arrays
+    # independently of the number of processes used by the inversion.
+    workers = n_para if n_para_gap is None else n_para_gap
+    workers = min(workers, max(1, n_pt // 1000))
+    n_gap_chunks = int(np.ceil(n_pt/25000)) if n_para_gap == 1 else workers
+    chunk_size = int(np.ceil(n_pt/n_gap_chunks))
+    print('  with {} worker(s), {} chunk(s)...'.format(workers, n_gap_chunks),
+          flush=True)
+
+    # At peak: ns_loop4ifg (int32), two int8 loop temporaries,
+    # bool_loop and the gap array for this chunk.
+    mem_mb = (4*n_ifg + 3*len(Aloop) + n_im)*chunk_size/2**20
+
+    def store(i, result):
+        idx = valid[i*chunk_size:(i+1)*chunk_size]
+        n_gap[idx], gap[:, idx], n_ifg_noloop[idx] = result
+
+    tools_lib.run_pool(count_gaps_wrapper, range(n_gap_chunks), workers,
+                       mem_per_worker_mb=mem_mb, store=store)
+
+
+#%%
 def count_gaps_wrapper(i):
-    print("    Running {:2}/{:2}th patch...".format(i+1, n_para_gap), flush=True)
-    n_pt_patch = int(np.ceil(unwpatch.shape[0]/n_para_gap))
+    print("    Running {:2}/{:2}th patch...".format(i+1, n_gap_chunks), flush=True)
+    n_pt_patch = int(np.ceil(unwpatch.shape[0]/n_gap_chunks))
     n_im = G.shape[1]+1
     if len(Aloop) != 0:
         n_loop, n_ifg = Aloop.shape

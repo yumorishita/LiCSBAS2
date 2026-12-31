@@ -105,6 +105,7 @@ p13_inv_alg=""	# LS (default) or WLS
 p13_mem_size=""	# default: 8000 (MB)
 p13_gamma=""	# default: 0.0001
 p13_n_para=""	# default: # of usable CPU-1
+p13_n_para_gap="" # 1: serial CPU gap chunks only (default: --n_para)
 p13_n_unw_r_thre=""	# defualt: 1
 p13_keep_incfile="n"	# y/n. default: n
 p14_vstd="n"	# y/n. default: n (vstd is not calculated nor used in step15)
@@ -310,7 +311,7 @@ if [ $start_step -le 13 -a $end_step -ge 13 ];then
   if [ ! -z $p13_gamma ];then p13_op="$p13_op --gamma $p13_gamma"; fi
   if [ ! -z $p13_n_para ];then p13_op="$p13_op --n_para $p13_n_para";
   elif [ ! -z $n_para ];then p13_op="$p13_op --n_para $n_para";fi
-  if [ ! -z $p13_n_para ];then p13_op="$p13_op --n_para $p13_n_para"; fi
+  if [ -n "$p13_n_para_gap" ];then p13_op="$p13_op --n_para_gap $p13_n_para_gap"; fi
   if [ ! -z $p13_n_unw_r_thre ];then p13_op="$p13_op --n_unw_r_thre $p13_n_unw_r_thre"; fi
   if [ $p13_keep_incfile == "y" ];then p13_op="$p13_op --keep_incfile"; fi
   if [ $gpu == "y" ];then p13_op="$p13_op --gpu"; fi
