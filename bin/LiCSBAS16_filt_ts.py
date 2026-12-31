@@ -352,7 +352,12 @@ def main(argv=None):
 
     ### demerr
     if demerrflag:
-        bperp = np.float32(np.array(cumh5['bperp'][()].tolist()))
+        # Cumulative displacement starts at the first retained epoch, but
+        # the baseline reference scene (e.g. ALOS) may be a different one.
+        # Use differences for the fit and correction, keeping the HDF5
+        # baselines in their original reference frame.
+        bp = np.asarray(cumh5['bperp'][()], dtype=np.float64)
+        bperp = (bp - bp[0]).astype(np.float32)
         demerrfile = os.path.join(resultsdir, 'demerr')
 
 
