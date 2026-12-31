@@ -204,6 +204,37 @@ def run16_copy(ts16, geocml, run_script, tsname, *args, add_cum=None):
     return tsdir
 
 
+def test_step16_demerr_nonzero_initial_baseline(ts15, geocml, run_script):
+    """A shared prime scene need not be the first retained acquisition."""
+    tsdir = geocml.workdir / 'TS_demerr'
+    shutil.copytree(ts15, tsdir)
+    # Old nine-column baseline format, relative to the third acquisition.
+    path = tsdir / 'baselines'
+    bp = np.array(synth.BPERP) - synth.BPERP[2]
+    with path.open('w') as f:
+        for i, date in enumerate(synth.IMDATES[1:], 1):
+            print(i, synth.IMDATES[0], date, bp[i]-bp[0], 12*i,
+                  -24, 12*i-24, bp[0], bp[i], file=f)
+    baselines = io_lib.read_bperp_file(str(path), synth.IMDATES)
+    np.testing.assert_allclose(baselines, bp)
+    coef = np.linspace(-0.1, 0.1, geocml.width)[None, :]
+    with h5py.File(tsdir / 'cum.h5', 'r+') as f:
+        # Use exact linear motion so the fixture's phase noise cannot
+        # project onto the baseline coefficient.
+        original = geocml.dt_cum[:, None, None] * geocml.vel_mm
+        f['bperp'][...] = baselines
+        f['cum'][...] = original + (bp-bp[0])[:, None, None] * coef
+
+    run_script('LiCSBAS16_filt_ts.py', '-t', tsdir.name, '--n_para', '1',
+               '--demerr', '--nomask', '-s', '0', cwd=geocml.workdir)
+    with h5py.File(tsdir / 'cum_filt.h5', 'r') as f:
+        corrected = f['cum'][()]
+        np.testing.assert_allclose(f['bperp'][()], baselines)
+    # Compare relative to a common pixel: step 16 selects a new spatial ref.
+    np.testing.assert_allclose(corrected - corrected[:, :1, :1],
+                               original - original[:, :1, :1], atol=1.e-4)
+
+
 def test_step16_lsq_hp_in_time(ts16, geocml, run_script):
     """LP in time is the value at each epoch of the linear fit to n_lsq_t
     epochs around it, shifted inward near both ends. Add a nonlinear signal
