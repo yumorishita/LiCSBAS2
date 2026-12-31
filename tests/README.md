@@ -24,6 +24,8 @@ also acts as an early warning when a new upstream release breaks LiCSBAS.
 
 - `test_tools_lib.py`, `test_inv_lib.py`, `test_loop_lib.py`,
   `test_io_lib.py`, `test_plot_lib.py` — unit tests of `LiCSBAS_lib`.
+- `test_step13_gap.py` — unit test of the gap and loop counting of step 13
+  against a naive pixel-by-pixel count.
 - `test_bin_smoke.py` (marker `smoke`) — runs steps 11–16 and
   `LiCSBAS_cum2vel.py` as subprocesses on a synthetic 10x10-pixel,
   5-epoch dataset with a known velocity field, and checks the inverted

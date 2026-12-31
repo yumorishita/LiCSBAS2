@@ -106,7 +106,7 @@ def main(argv=None):
         argv = sys.argv
 
     start = time.time()
-    ver="1.5.5"; date=20260818; author="Y. Morishita"
+    ver="1.5.6"; date=20261231; author="Y. Morishita"
     print("\n{} ver{} {} {}".format(os.path.basename(argv[0]), ver, date, author), flush=True)
     print("{} {}".format(os.path.basename(argv[0]), ' '.join(argv[1:])), flush=True)
 
@@ -589,11 +589,9 @@ def main(argv=None):
                       flush=True)
 
                 ### Devide unwpatch by n_para for parallel processing
-                _n_loop = Aloop.shape[0] if len(Aloop) != 0 else 0
-                ### At peak count_gaps_wrapper holds ns_loop4ifg
-                ### (n_ifg, n_pt) int32, two int8 temporaries of (n_pt, n_loop)
-                ### each, bool_loop (n_loop, n_pt) and _gap_patch (n_im-1, n_pt)
-                _mem_per_worker_mb = ((4*n_ifg + 3*_n_loop + n_im)*
+                # At peak count_gaps_wrapper holds bool_valid, bool_inloop and
+                # their comparison (n_ifg, n_pt), and _gap_patch (n_im-1, n_pt)
+                _mem_per_worker_mb = ((3*n_ifg + n_im)*
                     np.ceil(n_pt_unnan/n_para_gap)/2**20)
                 _result = np.array(
                     tools_lib.run_pool(count_gaps_wrapper, range(n_para_gap),
@@ -852,53 +850,28 @@ def count_gaps_wrapper(i):
     print("    Running {:2}/{:2}th patch...".format(i+1, n_para_gap), flush=True)
     n_pt_patch = int(np.ceil(unwpatch.shape[0]/n_para_gap))
     n_im = G.shape[1]+1
-    if len(Aloop) != 0:
-        n_loop, n_ifg = Aloop.shape
-    else:
-        n_loop = 0
-        n_ifg = 0
 
     if i*n_pt_patch >= unwpatch.shape[0]:
         # Nothing to do
         return
 
-    ### n_gap and gap location
-#    ns_unw_unnan4inc = (np.matmul(np.int8(G[:, :, None]), (~np.isnan(unwpatch.T))[:, None, :])).sum(axis=0, dtype=np.int16) #n_ifg, n_im-1, n_pt -> n_im-1, n_pt
-    ns_unw_unnan4inc = np.array([(G[:, j]*
-                          (~np.isnan(unwpatch[i*n_pt_patch:(i+1)*n_pt_patch])))
-                         .sum(axis=1, dtype=np.int16) for j in range(n_im-1)])
-                    #n_ifg*(n_pt,n_ifg) -> (n_im-1,n_pt)
-    _ns_gap_patch = (ns_unw_unnan4inc==0).sum(axis=0) #n_pt
-    _gap_patch = ns_unw_unnan4inc==0
+    # Contiguous in memory for each ifg because ifgs are picked up below
+    bool_valid = np.ascontiguousarray(
+        ~np.isnan(unwpatch[i*n_pt_patch:(i+1)*n_pt_patch]).T)  # (n_ifg, n_pt)
 
-    del ns_unw_unnan4inc
+    # n_gap and gap location: gap if no valid ifg covers the increment
+    _gap_patch = np.array([~bool_valid[G[:, j] == 1].any(axis=0)
+                           for j in range(n_im-1)])  # (n_im-1, n_pt)
+    _ns_gap_patch = _gap_patch.sum(axis=0)  # n_pt
 
-    ### n_ifg_noloop
-    # n_ifg*(n_pt,n_ifg)->(n_loop,n_pt)
-    # Number of ifgs for each loop at eath point.
-    # 3 means complete loop, 1 or 2 means broken loop.
-    ns_ifg4loop = np.array([(np.abs(Aloop[j, :])*
-                         (~np.isnan(unwpatch[i*n_pt_patch:(i+1)*n_pt_patch])))
-                            .sum(axis=1, dtype=np.int16) for j in range(n_loop)])
-                    ## int16: 0-3 ifgs in a loop
-    bool_loop = (ns_ifg4loop==3) #(n_loop,n_pt) identify complete loop only
-    del ns_ifg4loop
-
-    # n_loop*(n_loop,n_pt)*n_pt->(n_ifg,n_pt)
-    # Number of loops for each ifg at eath point.
-    ns_loop4ifg = np.array([(
-            (np.abs(Aloop[:, j])*bool_loop.T).T*
-            (~np.isnan(unwpatch[i*n_pt_patch:(i+1)*n_pt_patch, j]))
-            ).sum(axis=0, dtype=np.int32) for j in range(n_ifg)]) #
-                    ## int32: counts loops, up to n_loop
-    del bool_loop
-
-    ns_ifg_noloop_tmp = (ns_loop4ifg==0).sum(axis=0) #n_pt
-    del ns_loop4ifg
-
-    ns_nan_ifg = np.isnan(unwpatch[i*n_pt_patch:(i+1)*n_pt_patch, :]).sum(axis=1)
-    #n_pt, nan ifg count
-    _ns_ifg_noloop_patch = ns_ifg_noloop_tmp - ns_nan_ifg
+    # n_ifg_noloop: valid ifgs which belong to no complete loop.
+    # Only the 3 ifgs of each loop are read, instead of multiplying all ifgs
+    # by the mostly zero Aloop.
+    bool_inloop = np.zeros_like(bool_valid)
+    for Aloop1 in Aloop:
+        ix_ifg = np.flatnonzero(Aloop1)
+        bool_inloop[ix_ifg] |= bool_valid[ix_ifg].all(axis=0)
+    _ns_ifg_noloop_patch = (bool_valid > bool_inloop).sum(axis=0)  # n_pt
 
     return _ns_gap_patch, _gap_patch, _ns_ifg_noloop_patch
 
